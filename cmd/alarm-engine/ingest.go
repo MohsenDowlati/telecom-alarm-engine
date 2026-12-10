@@ -6,10 +6,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"maps"
 	"mime"
 	"net/http"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,85 +16,66 @@ import (
 
 const maxWebhookBytes = 64 << 10
 
-type memoryEvents struct {
-	mu   sync.Mutex
-	byID map[string]alarm.Event
-}
-
-func newMemoryEvents() *memoryEvents {
-	return &memoryEvents{byID: make(map[string]alarm.Event)}
-}
-
 type ingestResponse struct {
 	Outcome string      `json:"outcome"`
 	Event   alarm.Event `json:"event"`
 }
 
-func (s *memoryEvents) ingest(w http.ResponseWriter, r *http.Request) {
-	receivedAt := time.Now()
+func ingest(store eventStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		receivedAt := time.Now()
 
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		rejectWebhook(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
-			"Content-Type must be application/json", "")
-		return
-	}
-
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBytes))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			rejectWebhook(w, http.StatusRequestEntityTooLarge, "body_too_large",
-				"request body exceeds 65536 bytes", "")
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			rejectWebhook(w, 415, "unsupported_media_type",
+				"Content-Type must be application/json", "")
 			return
 		}
-		rejectWebhook(w, http.StatusBadRequest, "invalid_body", "could not read request body", "")
-		return
-	}
 
-	in, err := decodeInput(body)
-	if err != nil {
-		writeInputError(w, err)
-		return
-	}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBytes))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				rejectWebhook(w, 413, "body_too_large", "request body exceeds 65536 bytes", "")
+			} else {
+				rejectWebhook(w, 400, "invalid_body", "could not read request body", "")
+			}
+			return
+		}
 
-	event, err := alarm.Normalize(in, receivedAt, alarm.TransportHTTP)
-	if err != nil {
-		writeInputError(w, err)
-		return
-	}
+		in, err := decodeInput(body)
+		if err != nil {
+			writeInputError(w, err)
+			return
+		}
+		event, err := alarm.Normalize(in, receivedAt, alarm.TransportHTTP)
+		if err != nil {
+			writeInputError(w, err)
+			return
+		}
 
-	stored, outcome := s.record(event)
-	switch outcome {
-	case "accepted":
-		writeJSON(w, http.StatusCreated, ingestResponse{Outcome: outcome, Event: stored})
-	case "replayed":
-		writeJSON(w, http.StatusOK, ingestResponse{Outcome: outcome, Event: stored})
-	case "conflict":
-		rejectWebhook(w, http.StatusConflict, "event_id_conflict",
-			"event_id already belongs to a different payload", "event_id")
-	}
-}
+		ctx, cancel := storageContext(r.Context())
+		defer cancel()
+		stored, outcome, err := store.record(ctx, event)
+		if err != nil {
+			slog.Error("event storage failed", "event_id", event.EventID, "transport", "http")
+			writeError(w, 503, "storage_unavailable", "could not confirm storage; retry with the same event_id")
+			return
+		}
 
-func (s *memoryEvents) record(event alarm.Event) (alarm.Event, string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	existing, found := s.byID[event.EventID]
-	if !found {
-		s.byID[event.EventID] = event
-		return event, "accepted"
+		switch outcome {
+		case "accepted":
+			writeJSON(w, 201, ingestResponse{Outcome: outcome, Event: stored})
+		case "replayed":
+			writeJSON(w, 200, ingestResponse{Outcome: outcome, Event: stored})
+		case "conflict":
+			rejectWebhook(w, 409, "event_id_conflict",
+				"event_id already belongs to a different payload", "event_id")
+		default:
+			slog.Error("unexpected storage outcome", "outcome", outcome)
+			writeError(w, 500, "internal_error", "could not process event")
+		}
 	}
-
-	if existing.Key() == event.Key() &&
-		existing.State == event.State &&
-		existing.Severity == event.Severity &&
-		existing.OccurredAt.Equal(event.OccurredAt) &&
-		existing.Message == event.Message &&
-		maps.Equal(existing.Labels, event.Labels) {
-		return existing, "replayed"
-	}
-	return existing, "conflict"
 }
 
 var errInvalidJSON = errors.New("expected one UTF-8 JSON object")
@@ -196,18 +175,17 @@ func writeInputError(w http.ResponseWriter, err error) {
 	var validation *alarm.ValidationError
 	switch {
 	case errors.As(err, &validation):
-		rejectWebhook(w, http.StatusBadRequest, "invalid_field", validation.Message, validation.Field)
+		rejectWebhook(w, 400, "invalid_field", validation.Message, validation.Field)
 	case errors.Is(err, errInvalidJSON):
-		rejectWebhook(w, http.StatusBadRequest, "invalid_json", errInvalidJSON.Error(), "")
+		rejectWebhook(w, 400, "invalid_json", errInvalidJSON.Error(), "")
 	default:
 		slog.Error("alarm normalization failed", "error", err.Error())
-		writeError(w, http.StatusInternalServerError, "internal_error", "could not process event")
+		writeError(w, 500, "internal_error", "could not process event")
 	}
 }
 
 func rejectWebhook(w http.ResponseWriter, status int, code, message, field string) {
 	slog.Warn("webhook rejected", "transport", "http", "code", code, "field", field)
-
 	detail := map[string]string{"code": code, "message": message}
 	if field != "" {
 		detail["field"] = field
