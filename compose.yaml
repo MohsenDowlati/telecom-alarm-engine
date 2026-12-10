@@ -1,0 +1,19 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: alarm_lab
+      POSTGRES_USER: alarm_lab
+      POSTGRES_PASSWORD: "${ALARM_DB_PASSWORD:?Set ALARM_DB_PASSWORD in cmd first}"
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - alarm_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U alarm_lab -d alarm_lab"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  alarm_pgdata:
