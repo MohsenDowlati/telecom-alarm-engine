@@ -1,2 +1,11 @@
 .idea/
 .history/
+
+.env
+.env.*
+!.env.example
+
+bin/
+*.exe
+
+*.log

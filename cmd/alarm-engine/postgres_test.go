@@ -12,12 +12,17 @@ import (
 
 	"github.com/MohsenDowlati/telecom-alarm-engine/internal/alarm"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 )
 
 func TestPostgresEventPersistence(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
+	if err := godotenv.Load("../../.env"); err != nil {
+		t.Fatalf("failed to load .env: %v", err)
+	}
+
+	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		t.Fatal("TEST_DATABASE_URL is required for the PostgreSQL integration test")
+		t.Fatal("DATABASE_URL is required in .env")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

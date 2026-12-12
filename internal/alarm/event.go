@@ -30,19 +30,14 @@ const (
 	TransportHTTP Transport = "http"
 	TransportUDP  Transport = "udp"
 )
-
 const (
 	maxMessageBytes = 1024
 	maxLabelPairs   = 16
 )
 
 var (
-	uuidPattern = regexp.MustCompile(
-		`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`,
-	)
-	timestampPattern = regexp.MustCompile(
-		`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`,
-	)
+	uuidPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	timestampPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
 )
 
 // Input contains only producer-supplied fields.
@@ -71,8 +66,8 @@ type Event struct {
 	Transport  Transport         `json:"transport"`
 	Message    string            `json:"message,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
+	Processing string            `json:"processing,omitempty"`
 }
-
 type Key struct {
 	SourceID   string
 	ResourceID string
@@ -80,26 +75,17 @@ type Key struct {
 }
 
 func (e Event) Key() Key {
-	return Key{
-		SourceID:   e.SourceID,
-		ResourceID: e.ResourceID,
-		AlarmCode:  e.AlarmCode,
-	}
+	return Key{SourceID: e.SourceID, ResourceID: e.ResourceID, AlarmCode: e.AlarmCode}
 }
 
-// ValidationError identifies a producer field that an ingestion client can fix.
 type ValidationError struct {
 	Field   string
 	Message string
 }
 
-func (e *ValidationError) Error() string {
-	return e.Field + ": " + e.Message
-}
+func (e *ValidationError) Error() string { return e.Field + ": " + e.Message }
 
 func Normalize(in Input, receivedAt time.Time, transport Transport) (Event, error) {
-	// These two values come from the listener. Failures here indicate
-	// an internal error and should not count as invalid producer input.
 	if receivedAt.IsZero() {
 		return Event{}, fmt.Errorf("normalize alarm: missing receive time")
 	}
@@ -111,7 +97,6 @@ func Normalize(in Input, receivedAt time.Time, transport Transport) (Event, erro
 	if !uuidPattern.MatchString(eventID) || eventID == "00000000-0000-0000-0000-000000000000" {
 		return Event{}, &ValidationError{"event_id", "a nonzero UUID in hyphenated form is required"}
 	}
-
 	sourceID, err := identifier("source_id", in.SourceID)
 	if err != nil {
 		return Event{}, err
@@ -145,7 +130,6 @@ func Normalize(in Input, receivedAt time.Time, transport Transport) (Event, erro
 	default:
 		return Event{}, &ValidationError{"state", "must be raised or cleared"}
 	}
-
 	occurredAt, err := parseOccurredAt(in.OccurredAt)
 	if err != nil {
 		return Event{}, err
@@ -157,7 +141,6 @@ func Normalize(in Input, receivedAt time.Time, transport Transport) (Event, erro
 	if err != nil {
 		return Event{}, err
 	}
-
 	return Event{
 		EventID:    eventID,
 		SourceID:   sourceID,
@@ -183,10 +166,7 @@ func identifier(field, value string) (string, error) {
 
 func parseOccurredAt(value string) (time.Time, error) {
 	if !timestampPattern.MatchString(value) {
-		return time.Time{}, &ValidationError{
-			"occurred_at",
-			"use RFC 3339 with a timezone and at most six fractional digits",
-		}
+		return time.Time{}, &ValidationError{"occurred_at", "use RFC 3339 with a timezone and at most six fractional digits"}
 	}
 	t, err := time.Parse(time.RFC3339, value)
 	if err != nil {
@@ -210,7 +190,6 @@ func copyLabels(input map[string]string) (map[string]string, error) {
 	if len(input) == 0 {
 		return nil, nil
 	}
-
 	labels := make(map[string]string, len(input))
 	for key, value := range input {
 		if strings.TrimSpace(key) == "" || !validText(key) || !validText(value) {

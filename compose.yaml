@@ -1,19 +1,113 @@
 services:
+
   db:
     image: postgres:17
+
     environment:
       POSTGRES_DB: alarm_lab
       POSTGRES_USER: alarm_lab
-      POSTGRES_PASSWORD: "${ALARM_DB_PASSWORD:?Set ALARM_DB_PASSWORD in cmd first}"
+      POSTGRES_PASSWORD: "${ALARM_DB_PASSWORD:?Set ALARM_DB_PASSWORD in .env}"
+
     ports:
-      - "127.0.0.1:55432:5432"
+      - "127.0.0.1:${DB_HOST_PORT:-55432}:5432"
+
     volumes:
       - alarm_pgdata:/var/lib/postgresql/data
+
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U alarm_lab -d alarm_lab"]
+      test:
+        - CMD-SHELL
+        - pg_isready -U alarm_lab -d alarm_lab
       interval: 3s
       timeout: 3s
-      retries: 15
+      retries: 20
+
+  migrate:
+    image: postgres:17
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    environment:
+      PGHOST: db
+      PGUSER: alarm_lab
+      PGDATABASE: alarm_lab
+      PGPASSWORD: "${ALARM_DB_PASSWORD:?Set ALARM_DB_PASSWORD in .env}"
+
+    volumes:
+      - ./migrations:/migrations:ro
+
+    entrypoint:
+      - /bin/sh
+      - -ec
+
+    command:
+      - |
+        for file in /migrations/[0-9][0-9][0-9]_*.sql; do
+          echo "Applying $$file"
+          psql -X -v ON_ERROR_STOP=1 -f "$$file"
+        done
+
+    restart: "no"
+
+
+  engine:
+    build: .
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+    environment:
+      HTTP_ADDR: "0.0.0.0:8080"
+
+      UDP_ADDR: "0.0.0.0:5514"
+
+      UDP_MAX_DATAGRAM_BYTES: "${UDP_MAX_DATAGRAM_BYTES:-8192}"
+
+      DEDUP_WINDOW: "${DEDUP_WINDOW:-30s}"
+
+      CORRELATION_WINDOW: "${CORRELATION_WINDOW:-60s}"
+
+      DATABASE_URL: "postgres://alarm_lab@db:5432/alarm_lab?sslmode=disable"
+
+      PGPASSWORD: "${ALARM_DB_PASSWORD:?Set ALARM_DB_PASSWORD in .env}"
+
+    ports:
+      - "127.0.0.1:${HTTP_HOST_PORT:-8080}:8080"
+      - "127.0.0.1:${UDP_HOST_PORT:-5514}:5514/udp"
+
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1:8080/readyz
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+    stop_grace_period: 20s
+
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+
+    depends_on:
+      engine:
+        condition: service_healthy
+
+    ports:
+      - "127.0.0.1:${PROM_HOST_PORT:-9090}:9090"
+
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - alarm_promdata:/prometheus
+
 
 volumes:
   alarm_pgdata:
+  alarm_promdata:
