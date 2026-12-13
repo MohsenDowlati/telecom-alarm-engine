@@ -1,0 +1,29 @@
+Benchmark Environment
+2026-12-13T20:23:25.4765532+03:30
+
+
+Name                      : Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz
+NumberOfCores             : 6
+NumberOfLogicalProcessors : 12
+
+
+
+
+
+
+RAM_GB : 15.91
+
+
+
+
+
+
+Caption : Microsoft Windows 11 Home
+Version : 10.0.26300
+
+
+
+
+go version go1.27.1 windows/amd64
+Docker version 28.3.0, build 38b7060
+Docker Compose version v2.38.1-desktop.1

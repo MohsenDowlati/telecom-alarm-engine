@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -20,15 +19,44 @@ import (
 )
 
 func main() {
-	logger := slog.New(
-		slog.NewJSONHandler(os.Stdout, nil),
-	)
-	slog.SetDefault(logger)
+	if err := runApplication(); err != nil {
+		slog.Error(
+			"service failed",
+			"error", err.Error(),
+		)
 
+		os.Exit(1)
+	}
+}
+
+func runApplication() error {
 	if err := godotenv.Load(); err != nil &&
 		!errors.Is(err, os.ErrNotExist) {
-		logger.Error("failed to load .env")
-		os.Exit(1)
+		return errors.New("failed to load .env")
+	}
+
+	stopLogging, err := startLogging()
+	if err != nil {
+		return err
+	}
+	defer stopLogging()
+
+	logger := slog.Default()
+
+	cfg, err := loadSettings()
+	if err != nil {
+		return fmt.Errorf(
+			"configuration validation failed: %w",
+			err,
+		)
+	}
+
+	dedup, correlation, err := ruleWindows()
+	if err != nil {
+		return fmt.Errorf(
+			"invalid alarm processing configuration: %w",
+			err,
+		)
 	}
 
 	ctx, stop := signal.NotifyContext(
@@ -38,79 +66,29 @@ func main() {
 	)
 	defer stop()
 
-	httpAddr := os.Getenv("HTTP_ADDR")
+	logger.Info(
+		"application starting",
+		"http_address", cfg.httpAddr,
+		"udp_address", cfg.udpAddr,
+		"udp_max_datagram_bytes", cfg.udpBytes,
+		"db_max_connections", cfg.db.MaxConns,
+		"http_max_header_bytes", httpMaxHeaderBytes,
+		"dedup_window", dedup,
+		"correlation_window", correlation,
+	)
 
-	if httpAddr == "" {
-		httpAddr = "127.0.0.1:8080"
-	}
-
-	udpAddr := os.Getenv("UDP_ADDR")
-
-	if udpAddr == "" {
-		udpAddr = "127.0.0.1:5514"
-	}
-
-	maxBytes := 8192
-
-	if value := os.Getenv("UDP_MAX_DATAGRAM_BYTES"); value != "" {
-		parsed, err := strconv.Atoi(value)
-
-		if err != nil || parsed < 256 || parsed > 65507 {
-			logger.Error(
-				"invalid UDP_MAX_DATAGRAM_BYTES",
-				"allowed_min", 256,
-				"allowed_max", 65507,
-			)
-			os.Exit(1)
-		}
-
-		maxBytes = parsed
-	}
-
-	if _, _, err := ruleWindows(); err != nil {
-		logger.Error(
-			"invalid alarm processing configuration",
-			"error", err.Error(),
-		)
-		os.Exit(1)
-	}
-
-	if err := run(
-		ctx,
-		httpAddr,
-		udpAddr,
-		maxBytes,
-		logger,
-	); err != nil {
-		logger.Error(
-			"service failed",
-			"error", err.Error(),
-		)
-		os.Exit(1)
-	}
+	return run(ctx, cfg, logger)
 }
 
 func run(
 	ctx context.Context,
-	httpAddress string,
-	udpAddress string,
-	maxBytes int,
+	cfg settings,
 	logger *slog.Logger,
 ) error {
-	dsn := os.Getenv("DATABASE_URL")
-
-	if dsn == "" {
-		return errors.New("DATABASE_URL is required")
-	}
-
-	config, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		return errors.New("invalid DATABASE_URL")
-	}
-
-	config.MaxConns = 8
-
-	pool, err := pgxpool.NewWithConfig(ctx, config)
+	pool, err := pgxpool.NewWithConfig(
+		ctx,
+		cfg.db,
+	)
 	if err != nil {
 		return errors.New(
 			"could not initialize PostgreSQL connection pool",
@@ -120,27 +98,36 @@ func run(
 
 	resolvedUDP, err := net.ResolveUDPAddr(
 		"udp",
-		udpAddress,
+		cfg.udpAddr,
 	)
 	if err != nil {
-		return fmt.Errorf("resolve UDP address: %w", err)
+		return fmt.Errorf(
+			"resolve UDP address: %w",
+			err,
+		)
 	}
 
-	udpConn, err := net.ListenUDP("udp", resolvedUDP)
+	udpConn, err := net.ListenUDP(
+		"udp",
+		resolvedUDP,
+	)
 	if err != nil {
 		return fmt.Errorf(
 			"listen UDP on %s: %w",
-			udpAddress,
+			cfg.udpAddr,
 			err,
 		)
 	}
 	defer udpConn.Close()
 
-	listener, err := net.Listen("tcp", httpAddress)
+	listener, err := net.Listen(
+		"tcp",
+		cfg.httpAddr,
+	)
 	if err != nil {
 		return fmt.Errorf(
 			"listen HTTP on %s: %w",
-			httpAddress,
+			cfg.httpAddr,
 			err,
 		)
 	}
@@ -149,30 +136,36 @@ func run(
 		pool: pool,
 	}
 
+	lifecycle, cancelLifecycle := context.WithCancel(ctx)
+	defer cancelLifecycle()
+
 	server := &http.Server{
-		Handler:           routes(ctx, store),
+		Handler: routes(
+			lifecycle,
+			store,
+		),
+
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+
 		ErrorLog: slog.NewLogLogger(
 			logger.Handler(),
 			slog.LevelError,
 		),
 	}
 
-	udpCtx, stopUDP := context.WithCancel(ctx)
-	defer stopUDP()
-
 	udpDone := make(chan error, 1)
 
 	go func() {
 		udpDone <- serveUDP(
-			udpCtx,
+			lifecycle,
 			udpConn,
 			store,
 			logger,
-			maxBytes,
+			cfg.udpBytes,
 		)
 	}()
 
@@ -190,7 +183,7 @@ func run(
 	logger.Info(
 		"UDP listener started",
 		"addr", udpConn.LocalAddr().String(),
-		"max_datagram_bytes", maxBytes,
+		"max_datagram_bytes", cfg.udpBytes,
 	)
 
 	logger.Info(
@@ -209,21 +202,28 @@ func run(
 
 		if err != nil &&
 			!errors.Is(err, http.ErrServerClosed) {
-			runErr = fmt.Errorf("serve HTTP: %w", err)
+			runErr = fmt.Errorf(
+				"serve HTTP: %w",
+				err,
+			)
 		}
 
 	case err := <-udpDone:
 		udpFinished = true
 
 		if err != nil {
-			runErr = fmt.Errorf("serve UDP: %w", err)
+			runErr = fmt.Errorf(
+				"serve UDP: %w",
+				err,
+			)
 		}
 
 	case <-ctx.Done():
 		logger.Info("shutdown requested")
 	}
 
-	stopUDP()
+	cancelLifecycle()
+
 	_ = udpConn.Close()
 
 	if !udpFinished {
@@ -273,6 +273,8 @@ func routes(
 	store eventStore,
 ) http.Handler {
 	router := chi.NewRouter()
+
+	router.Use(responseHeaders)
 
 	router.Get(
 		"/healthz",
@@ -373,6 +375,26 @@ func routes(
 	)
 
 	return router
+}
+
+func responseHeaders(
+	next http.Handler,
+) http.Handler {
+	return http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(
+				"X-Content-Type-Options",
+				"nosniff",
+			)
+
+			w.Header().Set(
+				"Cache-Control",
+				"no-store",
+			)
+
+			next.ServeHTTP(w, r)
+		},
+	)
 }
 
 func writeError(

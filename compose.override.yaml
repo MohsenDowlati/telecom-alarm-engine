@@ -1,5 +1,31 @@
 services:
 
+  engine:
+    environment:
+      LOG_BURST: "${LOG_BURST-10}"
+      DB_MAX_CONNS: "${DB_MAX_CONNS-8}"
+
+    read_only: true
+
+    cap_drop:
+      - ALL
+
+    security_opt:
+      - no-new-privileges:true
+
+    cpus: "${ENGINE_CPUS:-2.0}"
+
+    mem_limit: "${ENGINE_MEMORY:-512m}"
+
+    pids_limit: 128
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+
   grafana:
     image: grafana/grafana:13.2.0
 
